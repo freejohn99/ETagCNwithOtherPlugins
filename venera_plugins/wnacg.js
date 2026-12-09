@@ -7,7 +7,7 @@ class Wnacg extends ComicSource {
     // unique id of the source
     key = "wnacg"
 
-    version = "1.1.2"
+    version = "1.1.3"
 
     minAppVersion = "1.0.0"
 
@@ -326,6 +326,69 @@ class Wnacg extends ComicSource {
         return { chapters: chapters, chapterMap: chapterMap }
     }
 
+    // 拼接绝对 URL：兼容相对路径 / 绝对地址
+    _absUrl(path) {
+        let p = String(path || '')
+        if (/^https?:\/\//i.test(p)) return p
+        return `${this.baseUrl}${p.startsWith('/') ? '' : '/'}${p}`
+    }
+
+    // 解析上传者作品列表页。上传者页使用游标分页（...-cursor-<aid>.html），
+    // 无法用页码直接计算，需按“上一页的 next 链接”链式推进，并把链缓存到 data 中。
+    // param 形如 /albums-user-uid-41833.html
+    async _loadUploader(param, page) {
+        let m = RegExp("albums-user-uid-([0-9]+)").exec(param || '')
+        if (!m) throw 'Invalid uploader param'
+        let uid = m[1]
+        let cacheKey = 'wnacgUploaderNext_' + uid
+        let nextMap = this.loadData(cacheKey) || {}
+        let pageNo = parseInt(page)
+        if (isNaN(pageNo) || pageNo < 1) pageNo = 1
+
+        // nextMap[k] 保存第 k 页的相对/绝对路径（k >= 2）
+        let path = pageNo === 1 ? param : nextMap[pageNo]
+        // 缓存缺失（如直接跳到某页）时，从第 1 页起顺序补链
+        if (!path && pageNo > 1) {
+            let cur = 1
+            let curPath = param
+            while (cur < pageNo && curPath) {
+                let r = await Network.get(this._absUrl(curPath), {})
+                if (r.status !== 200) { curPath = null; break }
+                let d = new HtmlDocument(r.body)
+                let nextEl = d.querySelector("div.f_left.paginator span.next > a")
+                let nextPath = nextEl ? nextEl.attributes["href"] : null
+                d.dispose()
+                if (!nextPath) { curPath = null; break }
+                nextMap[cur + 1] = nextPath
+                curPath = nextPath
+                cur++
+            }
+            path = nextMap[pageNo] || null
+        }
+        // 已到末页：返回空列表让 ComicList 停止
+        if (!path) return { comics: [], maxPage: pageNo - 1 }
+
+        let res = await Network.get(this._absUrl(path), {})
+        if (res.status !== 200) throw `Invalid Status Code ${res.status}`
+        let document = new HtmlDocument(res.body)
+        let comicElements = document.querySelectorAll("div.grid div.gallary_wrap > ul.cc > li")
+        let comics = []
+        for (let el of comicElements) {
+            comics.push(this.parseComic(el))
+        }
+        let nextEl = document.querySelector("div.f_left.paginator span.next > a")
+        let nextPath = nextEl ? nextEl.attributes["href"] : null
+        document.dispose()
+
+        if (nextPath) {
+            nextMap[pageNo + 1] = nextPath
+            this.saveData(cacheKey, nextMap)
+            return { comics: comics, maxPage: pageNo + 1 }
+        }
+        this.saveData(cacheKey, nextMap)
+        return { comics: comics, maxPage: pageNo }
+    }
+
     parseComic(c) {
         let link = c.querySelector("div.pic_box > a").attributes["href"];
         let id = RegExp("(?<=-aid-)[0-9]+").exec(link)[0];
@@ -557,6 +620,10 @@ class Wnacg extends ComicSource {
          * @returns {Promise<{comics: Comic[], maxPage: number}>}
          */
         load: async (category, param, options, page) => {
+            // 上传者作品页：param 由 onClickTag 传入（/albums-user-uid-<uid>.html）
+            if (param && /albums-user-uid-[0-9]+/.test(param)) {
+                return await this._loadUploader(param, page)
+            }
             let url = this.baseUrl + param
             if (page !== 0) {
                 if (!url.includes("-")) {
@@ -857,10 +924,20 @@ class Wnacg extends ComicSource {
                 let notice = `【合集漫畫，共 ${count}】\n【Venera 預覽僅顯示第 1 話內容，切換章節請用章節按鈕】`
                 description = notice + (description ? `\n\n${description}` : '')
             }
+            let uploaderLinkEl = document.querySelector("div.asTBcell.uwuinfo > a")
+            let uploaderHref = uploaderLinkEl ? uploaderLinkEl.attributes["href"] : ''
             let uploaderEl = document.querySelector("div.asTBcell.uwuinfo > a > p")
             let uploader = uploaderEl ? uploaderEl.text : ''
+            // 记录 上传者名 -> 作品页路径，供 onClickTag 跳转
+            if (uploader && uploaderHref && /albums-user-uid-[0-9]+/.test(uploaderHref)) {
+                let pathKey = 'wnacgUploaderPath_' + uploader
+                if (this.loadData(pathKey) !== uploaderHref) {
+                    this.saveData(pathKey, uploaderHref)
+                }
+            }
 
             let tags = new Map()
+            if (uploader) tags.set("Uploader", [uploader])
             if (labelMap["頁數"]) tags.set("頁數", [labelMap["頁數"]])
             if (labelMap["章節"]) tags.set("章節", [labelMap["章節"]])
             if (labelMap["狀態"]) tags.set("狀態", [labelMap["狀態"]])
@@ -959,6 +1036,17 @@ class Wnacg extends ComicSource {
          * @returns {{action: string, keyword: string, param: string?}}
          */
         onClickTag: (namespace, tag) => {
+            // 上传者：跳转到该上传者的作品列表页
+            if (namespace === 'Uploader') {
+                let path = this.loadData('wnacgUploaderPath_' + tag)
+                if (path) {
+                    return {
+                        action: 'category',
+                        keyword: tag,
+                        param: path,
+                    }
+                }
+            }
             return {
                 action: 'search',
                 keyword: tag,
@@ -1012,6 +1100,7 @@ class Wnacg extends ComicSource {
             'Custom Domain': '自定义域名',
             'Custom domain is not set': '未设置自定义域名',
             'Selected domain is unavailable': '所选域名不可用，请先刷新域名列表',
+            'Uploader': '上传者',
             'Day': '日',
             'Week': '周',
             'Month': '月',
@@ -1024,6 +1113,7 @@ class Wnacg extends ComicSource {
             'Custom Domain': '自定義域名',
             'Custom domain is not set': '未設置自定義域名',
             'Selected domain is unavailable': '所選域名不可用，請先刷新域名列表',
+            'Uploader': '上傳者',
             'Day': '日',
             'Week': '周',
             'Month': '月',
