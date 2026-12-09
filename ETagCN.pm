@@ -32,7 +32,7 @@ sub plugin_info {
         namespace   => "etagcn",
         login_from  => "ehlogin",
         author      => "FreeJohn&DeepSeek",
-        version     => "2.6.5",
+        version     => "2.6.6",
         description =>
           "搜索 g.e-hentai 以查找与您的存档匹配的标签,并将原标签翻译为中文标签. <br/><i class='fa fa-exclamation-circle'></i> 此插件将使用存档的 source: tag （如果存在）",
         icon =>
@@ -96,6 +96,10 @@ sub get_tags {
     my $domain = ( $enablepanda ? 'https://exhentai.org' : 'https://e-hentai.org' );
     my $hasSrc = 0;
 
+    # 画廊是通过什么方式定位的：gid（oneshot/source/文件名 URL/标题内 gid）或 title（文本搜索）。
+    # 只有 title 搜索命中的情况需要额外校验语言，避免把其它语言版本的标题覆盖到本档案上。
+    my $match_method = "gid";
+
     # Quick regex to get the E-H archive ids from the provided url or source tag
     if ( $lrr_info->{oneshot_param} =~ /.*\/g\/([0-9]*)\/([0-z]*)\/*.*/ ) {
         $gID    = $1;
@@ -116,7 +120,7 @@ sub get_tags {
 
         # Craft URL for Text Search on EH if there's no user argument
         try {
-            ( $gID, $gToken ) = &lookup_gallery(
+            ( $gID, $gToken, $match_method ) = &lookup_gallery(
                 $lrr_info->{archive_title},
                 $lrr_info->{existing_tags},
                 $lrr_info->{thumbnail_hash},
@@ -140,7 +144,7 @@ sub get_tags {
         $logger->info("Using gallery $gID / $gToken");
     }
 
-    my ( $ehtags, $ehtitle ) = &get_tags_from_EH(
+    my ( $ehtags, $ehtitle, $gallery_lang ) = &get_tags_from_EH(
         $ua,            $gID,              $gToken,     $jpntitle,   $additionaltags, $db_path,
         $autoupdate_db, $db_update_days,   $lrr_info->{archive_title}, $extract_authors, $extract_all_brackets
     );
@@ -151,7 +155,27 @@ sub get_tags {
     if ( $hashdata{tags} ne "" ) {
 
         if ( !$hasSrc ) { $hashdata{tags} .= ", source:" . ( split( '://', $domain ) )[1] . "/g/$gID/$gToken"; }
-        if ( $savetitle ) { $hashdata{title} = $ehtitle; }
+
+        if ($savetitle) {
+            # 标题搜索命中时，只有“画廊语言”与“文件名里已有的语言标记”一致才更新标题；
+            # 避免把法语/英语等其它版本的标题覆盖到中文/日文档案上。gid 直连则保持原行为。
+            if ( $match_method eq 'title' ) {
+                my $archive_lang = detect_title_language( $lrr_info->{archive_title} );
+                if ( $archive_lang ne '' && $gallery_lang ne '' && $archive_lang eq $gallery_lang ) {
+                    $hashdata{title} = $ehtitle;
+                    $logger->info("Updating title: title-search match language '$gallery_lang' matches filename marker");
+                }
+                else {
+                    $logger->info( "Keeping existing title: title-search match language '"
+                          . ( $gallery_lang ne '' ? $gallery_lang : 'unknown' )
+                          . "' does not match filename marker '"
+                          . ( $archive_lang ne '' ? $archive_lang : 'none' ) . "'" );
+                }
+            }
+            else {
+                $hashdata{title} = $ehtitle;
+            }
+        }
     }
 
     #Return a hash containing the new metadata - it will be integrated in LRR.
@@ -275,7 +299,7 @@ sub extract_all_bracket_tags ($title) {
 sub detect_lang_key ($c) {
     return 'chinese'  if $c =~ /(中国语|中国語|中文|中國|简体|简中|繁體|繁体|繁中|中国翻訳|中国翻译|汉化|漢化|chinese|\bchs?\b|\bcht\b|\bchi\b)/i;
     return 'japanese' if $c =~ /(日本語|日本语|日语|日文|japanese|\bjpn?\b)/i;
-    return 'english'  if $c =~ /(english|\beng\b|英语|英語)/i;
+    return 'english'  if $c =~ /(english|\beng\b|英语|英語|英訳|英文)/i;
     return 'korean'   if $c =~ /(korean|한국어|한글|韩语|韓語)/i;
     return '';
 }
@@ -283,6 +307,38 @@ sub detect_lang_key ($c) {
 # 是否像汉化组/翻译组
 sub is_scanlation_group ($c) {
     return $c =~ /(汉化组|漢化組|汉化社|漢化社|翻译组|翻譯組|字幕组|字幕組|扫图组|掃圖組|嵌字|汉化|漢化)/ ? 1 : 0;
+}
+
+# 从文件名/标题里识别语言标记（优先中文，其次日语）。
+# 只扫描括号内容，避免标题正文里的英文单词被误判为语言标记。
+sub detect_title_language ($title) {
+    my $t = $title // '';
+    my %found;
+    while ( $t =~ /[\[【(（]\s*([^\]】)）]*?)\s*[\]】)）]/g ) {
+        my $k = detect_lang_key($1);
+        $found{$k} = 1 if $k ne '';
+    }
+    return 'chinese'  if $found{chinese};
+    return 'japanese' if $found{japanese};
+    return 'english'  if $found{english};
+    return 'korean'   if $found{korean};
+    return '';
+}
+
+# 从 EH 返回的 language:* 标签里取主语言（忽略 translated/rewrite 这类元标签）。
+sub primary_language_from_tags (@tags) {
+    my %lang;
+    for my $t (@tags) {
+        next if !defined $t;
+        $lang{ lc $1 } = 1 if $t =~ /^language:([a-z0-9_-]+)$/i;
+    }
+    return 'chinese'  if $lang{chinese};
+    return 'japanese' if $lang{japanese};
+    for my $k ( sort keys %lang ) {
+        next if $k eq 'translated' || $k eq 'rewrite';
+        return $k;
+    }
+    return '';
 }
 
 # 精确（不区分大小写）去重，保持顺序
@@ -295,6 +351,100 @@ sub dedupe_tags (@list) {
         next if $seen{ lc($t) }++;
         push @out, $t;
     }
+    return @out;
+}
+
+# normalize_eh_search_title(title)
+# 归一化用于 EH 搜索的标题：
+#   - 去掉前导 gid 与下载器附带的压缩包扩展名（.zip/.rar/.cbz...）
+#   - 把全角波浪线 ～(U+FF5E) 与 ASCII ~ 统一成 EH 标题实际使用的 〜(U+301C)
+# EH 的精确短语搜索对这两点非常敏感：多一个 ".zip" 或波浪线码点不同都会直接 0 结果。
+sub normalize_eh_search_title ($title) {
+    my $t = trim( $title // '' );
+    $t =~ s/^\s*\d{4,}\s*-\s*//;
+    $t =~ s/\.(?:zip|rar|7z|cbz|cbr|tar|gz|bz2)$//i;
+    $t =~ s/[～~]/〜/g;
+    return trim($t);
+}
+
+# strip_trailing_title_annotations(title)
+# 去掉标题末尾的语言/汉化/版本等注解括号，例如 "[中国翻訳]"/"[Chinese]"/"【DL版】"。
+# 只处理末尾连续的括号组，且不会把整段标题剥空。
+sub strip_trailing_title_annotations ($title) {
+    my $prev = trim( $title // '' );
+    while (1) {
+        my $next = $prev;
+        last unless $next =~ s/\s*[\[【(（][^\[\]【】()（）]*[\]】)）]\s*$//;
+        last unless $next =~ /\S/;
+        $prev = trim($next);
+    }
+    return $prev;
+}
+
+# strip_annotation_brackets(title)
+# 去掉语言/汉化/版本类注解括号（不限位置，如 "[中国翻訳]"/"(English)"/"【DL版】"），
+# 保留艺术家、作品名等普通括号。用于注解不在标题末尾时的兜底搜索。
+sub strip_annotation_brackets ($title) {
+    my $t = trim( $title // '' );
+    $t =~ s{([\[【(（])\s*([^\[\]【】()（）]*?)\s*([\]】)）])}{
+        my ( $open, $content, $close ) = ( $1, $2, $3 );
+        ( detect_lang_key($content) ne ''
+              || $content =~ /(dl版|digital|無修正|无修正|uncensored|decensored|分册版|分冊版|单行本|單行本|vol\.?\s*\d+|第\s*\d+\s*[卷話话])/i )
+          ? ' '
+          : "$open$content$close";
+    }ge;
+    $t =~ s/\s+/ /g;
+    return trim($t);
+}
+
+# title_search_variants(title)
+# 生成标题搜索的候选 f_search 文本（按优先级去重）：
+#   1. 精确短语（归一化后的完整标题 / 原始标题）
+#   2. 精确短语（去掉末尾注解括号）
+#   3. 精确短语（去掉任意位置的注解括号）
+#   4. 分词搜索（EH 按空格 AND，作为兜底）
+# 原始精确短语搜不到时，后续候选能覆盖扩展名/波浪线/后缀/注解位置差异。
+sub title_search_variants ($title) {
+    my $norm = normalize_eh_search_title($title);
+    my $raw  = trim( $title // '' );
+    $raw =~ s/^\s*\d{4,}\s*-\s*//;
+    $raw =~ s/\.(?:zip|rar|7z|cbz|cbr|tar|gz|bz2)$//i;
+    $raw = trim($raw);
+
+    my ( @out, %seen );
+    my $add = sub {
+        my ( $q, $label ) = @_;
+        return if !defined $q;
+        $q = trim($q);
+        return if $q eq '';
+        return if $seen{$q}++;
+        push @out, { query => $q, label => $label };
+    };
+
+    my @bases = grep { $_ ne '' } ( $norm, ( $raw ne $norm ? $raw : () ) );
+
+    $add->( "\"$_\"" , 'exact' )                for @bases;
+    for my $base (@bases) {
+        my $s = strip_trailing_title_annotations($base);
+        $add->( "\"$s\"", 'exact-no-suffix' ) if $s ne '' && $s ne $base;
+    }
+    for my $base (@bases) {
+        my $s = strip_annotation_brackets($base);
+        $add->( "\"$s\"", 'exact-no-annot' ) if $s ne '' && $s ne $base;
+    }
+    $add->( $_, 'terms' ) for @bases;
+    for my $base (@bases) {
+        my $s = strip_trailing_title_annotations($base);
+        $add->( $s, 'terms-no-suffix' ) if $s ne '' && $s ne $base;
+    }
+    for my $base (@bases) {
+        my $s = strip_annotation_brackets($base);
+        $add->( $s, 'terms-no-annot' ) if $s ne '' && $s ne $base;
+    }
+
+    # 限制候选数量，避免极端标题在搜索阶段发送过多请求。
+    splice( @out, 10 ) if @out > 10;
+
     return @out;
 }
 
@@ -316,7 +466,7 @@ sub lookup_gallery ( $title, $tags, $thumbhash, $ua, $domain, $defaultlanguage, 
         my ( $gId, $gToken ) = &ehentai_parse( $URL, $ua );
 
         if ( $gId ne "" && $gToken ne "" ) {
-            return ( $gId, $gToken );
+            return ( $gId, $gToken, 'thumbnail' );
         }
         $logger->info("Thumbnail search returned no match, trying next method");
     }
@@ -328,9 +478,10 @@ sub lookup_gallery ( $title, $tags, $thumbhash, $ua, $domain, $defaultlanguage, 
         $logger->info("gID search is enabled but no gID could be parsed from title: '$title'");
     }
     if ( $search_gid && $title_gid ) {
-        # 先普通 gid 搜索；未命中再带上 f_sh=on 试试（可能命中的是已删除/隐藏的画廊）
-        my $base_q  = uri_escape_utf8("gid:$title_gid");
-        my @suffix  = ( $expunged ? ('&f_sh=on') : ( '', '&f_sh=on' ) );
+        # f_sh=on 在 EH 是“只浏览已删除画廊”（Browse Expunged Galleries），不是“包含”。
+        # 所以始终先搜正常画廊；仅当用户开启“搜索已删除的画廊”且正常搜索未命中时，再试 f_sh=on。
+        my $base_q = uri_escape_utf8("gid:$title_gid");
+        my @suffix = ( '', ( $expunged ? ('&f_sh=on') : () ) );
 
         for my $suffix (@suffix) {
             $URL = $domain . "?f_search=" . $base_q . $suffix;
@@ -339,44 +490,60 @@ sub lookup_gallery ( $title, $tags, $thumbhash, $ua, $domain, $defaultlanguage, 
             my ( $gId, $gToken ) = &ehentai_parse( $URL, $ua );
 
             if ( $gId ne "" && $gToken ne "" ) {
-                return ( $gId, $gToken );
+                return ( $gId, $gToken, 'gid' );
             }
         }
         $logger->info("gID search (gid=$title_gid) returned no match, falling back to title search");
     }
 
-    # Strip a leading gallery id (e.g. "4210316-[artist] title") so it does not pollute the text search
-    my $search_title = $title;
-    $search_title =~ s/^\s*\d{4,}\s*-\s*//;
+    # Regular text search. EH 的精确短语搜索对后缀/波浪线/扩展名很敏感，
+    # 因此生成多组候选查询依次尝试，避免因这些差异而“搜不到”。
+    my $filter_suffix = "";
+    if ( $tags =~ /.*artist:\s?([^,\n]*),*.*/gi ) {
+        my $artist = trim($1);
+        if ( $artist ne '' && $artist =~ /^[\x00-\x7F]*$/ ) {
+            $filter_suffix .= "+" . uri_escape_utf8("artist:$artist");
+        }
+    }
+    if ( $defaultlanguage ne "" ) {
+        $filter_suffix .= "+" . uri_escape_utf8("language:$defaultlanguage");
+    }
+    # f_sh=on 在 EH 是“只浏览已删除画廊”，会排除所有正常画廊。
+    # 所以正常搜索必须始终先跑；只有当用户开启“搜索已删除的画廊”且全部正常候选都没命中时，再跑 expunged 模式。
+    my @exp_suffixes = ('');
+    push @exp_suffixes, '&f_sh=on' if $expunged;
 
-    # Regular text search (advanced options: Disable default filters for: Language, Uploader, Tags)
-    $URL = $domain . "?advsearch=1&f_sfu=on&f_sft=on&f_sfl=on" . "&f_search=" . uri_escape_utf8( qw(") . $search_title . qw(") );
+    my @variants = title_search_variants($title);
+    $logger->info( "Title search: " . scalar(@variants) . " candidate(s) for '" . ( $title // '' ) . "'" );
 
-    my $has_artist = 0;
+    my $first_variant = 1;
+    for my $exp_suffix (@exp_suffixes) {
+        for my $v (@variants) {
+            # 候选之间稍作停顿，避免短时间内连续请求触发 EH 的批量访问限制。
+            if ($first_variant) { $first_variant = 0 }
+            else                { sleep(1) }
 
-    # Add artist tag from the OG tags if it exists (and only contains ASCII characters)
-    if ( $tags =~ /.*artist:\s?([^,]*),*.*/gi ) {
-        my $artist = $1;
-        if ( $artist =~ /^[\x00-\x7F]*$/ ) {
-            $URL        = $URL . "+" . uri_escape_utf8("artist:$artist");
-            $has_artist = 1;
+            # 首个精确短语额外带 artist/language 过滤器以提高精度；其余候选保持纯查询，避免过滤器误杀。
+            my @suffixes = ('');
+            unshift @suffixes, $filter_suffix if $v->{label} eq 'exact' && $filter_suffix ne '';
+
+            for my $suffix (@suffixes) {
+                $URL = $domain . "?advsearch=1&f_sfu=on&f_sft=on&f_sfl=on&f_search="
+                  . uri_escape_utf8( $v->{query} ) . $suffix . $exp_suffix;
+
+                $logger->info( "Title search [" . $v->{label} . ( $suffix ne '' ? '+filters' : '' )
+                      . ( $exp_suffix ne '' ? '+expunged' : '' ) . "]: URL=$URL" );
+                my ( $gId, $gToken ) = &ehentai_parse( $URL, $ua );
+
+                if ( $gId ne "" && $gToken ne "" ) {
+                    return ( $gId, $gToken, 'title' );
+                }
+            }
         }
     }
 
-    # Add the language override, if it's defined.
-    if ( $defaultlanguage ne "" ) {
-        $URL = $URL . "+" . uri_escape_utf8("language:$defaultlanguage");
-    }
-
-    # Search expunged galleries if the option is enabled.
-    if ($expunged) {
-        $URL = $URL . "&f_sh=on";
-    }
-
-    $logger->info("Title search: URL=$URL");
-    my ( $gId, $gToken ) = &ehentai_parse( $URL, $ua );
-    $logger->info("Title search returned no match") if $gId eq "";
-    return ( $gId, $gToken );
+    $logger->info("Title search returned no match");
+    return ( "", "", "" );
 }
 
 # ehentai_parse(URL, UA)
@@ -392,13 +559,19 @@ sub ehentai_parse ( $url, $ua ) {
         return ( "", "" );
     }
 
-    my ( $gID, $gToken, $how ) = extract_gallery_from_dom($dom);
-    if ( !$gID ) {
+    my @cands = extract_galleries_from_dom($dom);
+    if ( !@cands ) {
         $logger->info( "No gallery in search results ($url): " . diagnose_search_page($dom) );
         return ( "", "" );
     }
 
-    $logger->info("Matched gallery $gID / $gToken (via $how)");
+    my $best = pick_preferred_gallery(@cands);
+    if ( @cands > 1 ) {
+        my $alts = join( ' ', map { $_->{gid} . '(' . ( $_->{langs} ne '' ? $_->{langs} : '?' ) . ')' } @cands );
+        $logger->info( "Search returned " . scalar(@cands) . " galleries, picked $best->{gid} ("
+              . ( $best->{langs} ne '' ? $best->{langs} : 'unknown' ) . "); candidates: $alts" );
+    }
+    $logger->info("Matched gallery $best->{gid} / $best->{token} (lang=" . ( $best->{langs} ne '' ? $best->{langs} : 'unknown' ) . ")");
 
     if ( index( $dom->to_string, "You are opening" ) != -1 ) {
         my $rand = 15 + int( rand( 51 - 15 ) );
@@ -407,36 +580,105 @@ sub ehentai_parse ( $url, $ua ) {
     }
 
     #Returning shit yo
-    return ( $gID, $gToken );
+    return ( $best->{gid}, $best->{token} );
 }
 
-# extract_gallery_from_dom(dom)
-# 取搜索结果里第一个画廊，返回 (gid, token, 匹配方式)。
+# extract_galleries_from_dom(dom)
+# 提取搜索结果页里的所有候选画廊（保持页面顺序），并附带语言标签，供上层按语言优选。
 # 兼容两种布局：
 #   布局A（访客/冷会话）: .glink 的父级是 <a href=".../g/ID/TOKEN/">
 #   布局B（登录后 gl4e/glname）: .glink 只是纯文本 div，真正的 <a href> 在行内其它位置
-sub extract_gallery_from_dom ($dom) {
+sub extract_galleries_from_dom ($dom) {
+
+    my ( @out, %seen );
+
+    my $collect_langs = sub {
+        my $node = shift;
+        return '' unless $node;
+        my %lang;
+        for my $gt ( @{ $node->find('.gt') } ) {
+            my $t = $gt->attr('title') // '';
+            $lang{$1} = 1 if $t =~ m{^language:([^\s,]+)$}i;
+        }
+        return join( ',', sort keys %lang );
+    };
+
+    my $push = sub {
+        my ( $gid, $token, $langs, $title ) = @_;
+        return if !$gid || !$token;
+        my $key = "$gid/$token";
+        return if $seen{$key}++;
+        push @out, { gid => $gid, token => $token, langs => ( $langs // '' ), title => ( $title // '' ) };
+    };
 
     # 1) .glink 自身或其父级 <a>
     for my $el ( @{ $dom->find('.glink') } ) {
+        my $anchor;
         for my $node ( $el, $el->parent ) {
             next unless $node;
             my $href = $node->attr('href') // '';
             if ( $href =~ m{hentai\.org/g/(\d+)/([0-9a-z]+)}i ) {
-                return ( $1, $2, 'glink' );
+                $anchor = $node;
+                last;
             }
         }
+        next unless $anchor;
+
+        my ($gid, $token) = ( $anchor->attr('href') =~ m{hentai\.org/g/(\d+)/([0-9a-z]+)}i );
+
+        # 语言标签通常在 <a> 内；少数布局下在同一行 <tr> 内，再兜底一次
+        my $langs = $collect_langs->($anchor);
+        if ( $langs eq '' ) {
+            my $row = $anchor->parent;
+            $row = $row->parent while $row && $row->tag ne 'tr';
+            $langs = $collect_langs->($row) if $row;
+        }
+
+        $push->( $gid, $token, $langs, $el->text );
     }
 
-    # 2) 兜底：页面上第一个指向画廊的 <a>
-    for my $a ( @{ $dom->find('a') } ) {
-        my $href = $a->attr('href') // '';
-        if ( $href =~ m{hentai\.org/g/(\d+)/([0-9a-z]+)}i ) {
-            return ( $1, $2, 'anchor' );
+    # 2) 兜底：.glink 布局无法定位到 <a> 时，扫描页面上所有指向画廊的 <a>。
+    #    仅在 1) 完全没有结果时执行，避免把侧栏/推荐位里的无关画廊也算进候选。
+    if ( !@out ) {
+        for my $a ( @{ $dom->find('a') } ) {
+            my $href = $a->attr('href') // '';
+            next unless $href =~ m{hentai\.org/g/(\d+)/([0-9a-z]+)}i;
+            my ( $gid, $token ) = ( $1, $2 );
+            my $gl    = $a->at('.glink');
+            my $title = $gl ? $gl->text : '';
+            $push->( $gid, $token, $collect_langs->($a), $title );
         }
     }
 
-    return ();
+    return @out;
+}
+
+# 单个候选的语言优先级：中文 0，日语 1，其它 2（数字越小越优先）。
+sub gallery_language_rank ($cand) {
+    my $langs = ' ' . lc( $cand->{langs} // '' ) . ' ';
+    return 0 if $langs =~ /[ ,]chinese[ ,]/;
+    return 1 if $langs =~ /[ ,]japanese[ ,]/;
+
+    # 没有语言标签时，退而从标题文字判断（如 "[中国翻訳]"/"[英訳]"）
+    my $k = detect_lang_key( $cand->{title} // '' );
+    return 0 if $k eq 'chinese';
+    return 1 if $k eq 'japanese';
+    return 2;
+}
+
+# 从多个候选里优选：中文 > 日语 > 其它；同优先级取页面中靠前者。
+sub pick_preferred_gallery (@cands) {
+    return unless @cands;
+    my $best      = $cands[0];
+    my $best_rank = gallery_language_rank($best);
+    for my $c ( @cands[ 1 .. $#cands ] ) {
+        my $r = gallery_language_rank($c);
+        if ( $r < $best_rank ) {
+            $best      = $c;
+            $best_rank = $r;
+        }
+    }
+    return $best;
 }
 
 # diagnose_search_page(dom)
@@ -520,6 +762,10 @@ sub get_tags_from_EH ( $ua, $gID, $gToken, $jpntitle, $additionaltags, $db_path,
 
     my $data    = $jsonresponse->{"gmetadata"};
     my @tags    = @{ @$data[0]->{"tags"} };
+
+    # 只用 EH 原始标签判断画廊语言（后面会混入从文件名提取的语言标签，不能用于此判断）
+    my $gallery_lang = primary_language_from_tags(@tags);
+
     my $ehtitle = @$data[0]->{ ( $jpntitle ? "title_jpn" : "title" ) };
     if ( $ehtitle eq "" && $jpntitle ) {
         $ehtitle = @$data[0]->{"title"};
@@ -558,7 +804,7 @@ sub get_tags_from_EH ( $ua, $gID, $gToken, $jpntitle, $additionaltags, $db_path,
     my $ehtags = join( ', ', @$cntags );
     $logger->info("Sending the following tags to LRR: $ehtags");
 
-    return ( $ehtags, $ehtitle );
+    return ( $ehtags, $ehtitle, $gallery_lang );
 }
 
 sub get_json_from_EH ( $ua, $gID, $gToken ) {
