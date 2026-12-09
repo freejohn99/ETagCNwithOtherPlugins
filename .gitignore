@@ -20,5 +20,6 @@ nytprof.out
 *.bs
 /_eumm/
 .vscode
-.kilo
+.kilo/*
+!.kilo/skills/
 
