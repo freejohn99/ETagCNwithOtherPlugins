@@ -32,7 +32,7 @@ sub plugin_info {
         namespace   => "etagcn",
         login_from  => "ehlogin",
         author      => "FreeJohn&DeepSeek",
-        version     => "2.6.6",
+        version     => "2.6.7",
         description =>
           "搜索 g.e-hentai 以查找与您的存档匹配的标签,并将原标签翻译为中文标签. <br/><i class='fa fa-exclamation-circle'></i> 此插件将使用存档的 source: tag （如果存在）",
         icon =>
@@ -157,9 +157,13 @@ sub get_tags {
         if ( !$hasSrc ) { $hashdata{tags} .= ", source:" . ( split( '://', $domain ) )[1] . "/g/$gID/$gToken"; }
 
         if ($savetitle) {
+            # 韩语候选只用于打标签，永远不改标题（保留原文件名标题）。
+            if ( $gallery_lang eq 'korean' ) {
+                $logger->info("Keeping existing title: matched gallery is Korean (Korean candidates never overwrite the title)");
+            }
             # 标题搜索命中时，只有“画廊语言”与“文件名里已有的语言标记”一致才更新标题；
             # 避免把法语/英语等其它版本的标题覆盖到中文/日文档案上。gid 直连则保持原行为。
-            if ( $match_method eq 'title' ) {
+            elsif ( $match_method eq 'title' ) {
                 my $archive_lang = detect_title_language( $lrr_info->{archive_title} );
                 if ( $archive_lang ne '' && $gallery_lang ne '' && $archive_lang eq $gallery_lang ) {
                     $hashdata{title} = $ehtitle;
@@ -300,7 +304,7 @@ sub detect_lang_key ($c) {
     return 'chinese'  if $c =~ /(中国语|中国語|中文|中國|简体|简中|繁體|繁体|繁中|中国翻訳|中国翻译|汉化|漢化|chinese|\bchs?\b|\bcht\b|\bchi\b)/i;
     return 'japanese' if $c =~ /(日本語|日本语|日语|日文|japanese|\bjpn?\b)/i;
     return 'english'  if $c =~ /(english|\beng\b|英语|英語|英訳|英文)/i;
-    return 'korean'   if $c =~ /(korean|한국어|한글|韩语|韓語)/i;
+    return 'korean'   if $c =~ /(korean|한국어|한글|韩语|韓語|韓国|韩国|韓訳|韩訳|韓国語|韩国语)/i;
     return '';
 }
 
@@ -320,8 +324,8 @@ sub detect_title_language ($title) {
     }
     return 'chinese'  if $found{chinese};
     return 'japanese' if $found{japanese};
-    return 'english'  if $found{english};
     return 'korean'   if $found{korean};
+    return 'english'  if $found{english};
     return '';
 }
 
@@ -334,11 +338,40 @@ sub primary_language_from_tags (@tags) {
     }
     return 'chinese'  if $lang{chinese};
     return 'japanese' if $lang{japanese};
+    return 'korean'   if $lang{korean};
     for my $k ( sort keys %lang ) {
         next if $k eq 'translated' || $k eq 'rewrite';
         return $k;
     }
     return '';
+}
+
+# 是否保留画廊自带的 language:* 标签：
+#   - 中文/日语画廊：始终保留
+#   - 韩语/英语等其它语言（翻译兜底候选）：只有画廊标题（title 或 title_jpn）与文件名完全一致时才保留
+sub keep_gallery_language_tags ($gallery_lang, $archive_title, $eh_title, $eh_title_jpn) {
+    return 1 if $gallery_lang eq '' || $gallery_lang eq 'chinese' || $gallery_lang eq 'japanese';
+
+    my $archive_t = trim( $archive_title // '' );
+    my $en_t      = trim( html_unescape( $eh_title     // '' ) );
+    my $jpn_t     = trim( html_unescape( $eh_title_jpn // '' ) );
+
+    return 1 if $en_t ne ''  && $en_t  eq $archive_t;
+    return 1 if $jpn_t ne '' && $jpn_t eq $archive_t;
+    return 0;
+}
+
+# 去掉语言相关的括号标签：language:*/语言:*，以及内容本身是语言标记的 标签:*（如 标签:韓国翻訳）。
+sub strip_language_bracket_tags (@tags) {
+    return grep {
+        my $tag  = $_;
+        my $drop = 0;
+        $drop = 1 if $tag =~ /^(?:language|语言):/i;
+        if ( $tag =~ /^标签:(.*)$/ ) {
+            $drop = 1 if detect_lang_key($1) ne '';
+        }
+        !$drop;
+    } @tags;
 }
 
 # 精确（不区分大小写）去重，保持顺序
@@ -603,12 +636,35 @@ sub extract_galleries_from_dom ($dom) {
         return join( ',', sort keys %lang );
     };
 
+    my $count_tags = sub {
+        my $node = shift;
+        return $node ? scalar( @{ $node->find('.gt') } ) : 0;
+    };
+
     my $push = sub {
-        my ( $gid, $token, $langs, $title ) = @_;
+        my ( $gid, $token, $langs, $title, $ntags ) = @_;
         return if !$gid || !$token;
         my $key = "$gid/$token";
         return if $seen{$key}++;
-        push @out, { gid => $gid, token => $token, langs => ( $langs // '' ), title => ( $title // '' ) };
+        push @out, {
+            gid   => $gid,
+            token => $token,
+            langs => ( $langs // '' ),
+            title => ( $title // '' ),
+            ntags => ( $ntags // 0 ),
+        };
+    };
+
+    # 取 .glink 所在行里标签最多的节点（通常标签都在 <a> 内，少数布局在 <tr> 内）
+    my $tag_node_for = sub {
+        my $anchor = shift;
+        my $best   = $anchor;
+        my $row    = $anchor->parent;
+        $row = $row->parent while $row && $row->tag ne 'tr';
+        if ( $row && $count_tags->($row) > $count_tags->($best) ) {
+            $best = $row;
+        }
+        return $best;
     };
 
     # 1) .glink 自身或其父级 <a>
@@ -626,15 +682,8 @@ sub extract_galleries_from_dom ($dom) {
 
         my ($gid, $token) = ( $anchor->attr('href') =~ m{hentai\.org/g/(\d+)/([0-9a-z]+)}i );
 
-        # 语言标签通常在 <a> 内；少数布局下在同一行 <tr> 内，再兜底一次
-        my $langs = $collect_langs->($anchor);
-        if ( $langs eq '' ) {
-            my $row = $anchor->parent;
-            $row = $row->parent while $row && $row->tag ne 'tr';
-            $langs = $collect_langs->($row) if $row;
-        }
-
-        $push->( $gid, $token, $langs, $el->text );
+        my $tag_node = $tag_node_for->($anchor);
+        $push->( $gid, $token, $collect_langs->($tag_node), $el->text, $count_tags->($tag_node) );
     }
 
     # 2) 兜底：.glink 布局无法定位到 <a> 时，扫描页面上所有指向画廊的 <a>。
@@ -646,36 +695,47 @@ sub extract_galleries_from_dom ($dom) {
             my ( $gid, $token ) = ( $1, $2 );
             my $gl    = $a->at('.glink');
             my $title = $gl ? $gl->text : '';
-            $push->( $gid, $token, $collect_langs->($a), $title );
+            my $tag_node = $tag_node_for->($a);
+            $push->( $gid, $token, $collect_langs->($tag_node), $title, $count_tags->($tag_node) );
         }
     }
 
     return @out;
 }
 
-# 单个候选的语言优先级：中文 0，日语 1，其它 2（数字越小越优先）。
+# 单个候选的语言优先级：中文 0，日语 1，韩语 2，其它 3（数字越小越优先）。
+# 韩语化有时比中文更快，所以在没有中文/日语候选时也接受韩语，而不是退回任意其它语言。
 sub gallery_language_rank ($cand) {
     my $langs = ' ' . lc( $cand->{langs} // '' ) . ' ';
     return 0 if $langs =~ /[ ,]chinese[ ,]/;
     return 1 if $langs =~ /[ ,]japanese[ ,]/;
+    return 2 if $langs =~ /[ ,]korean[ ,]/;
 
-    # 没有语言标签时，退而从标题文字判断（如 "[中国翻訳]"/"[英訳]"）
+    # 没有语言标签时，退而从标题文字判断（如 "[中国翻訳]"/"[英訳]"/"[韓国翻訳]"）
     my $k = detect_lang_key( $cand->{title} // '' );
     return 0 if $k eq 'chinese';
     return 1 if $k eq 'japanese';
-    return 2;
+    return 2 if $k eq 'korean';
+    return 3;
 }
 
-# 从多个候选里优选：中文 > 日语 > 其它；同优先级取页面中靠前者。
+# 从多个候选里优选：语言优先级 中文 > 日语 > 韩语 > 其它；
+# 同一语言优先级下优先标签更多的候选（避免选中几乎没有标签的重复条目）；
+# 仍然相同时取页面中靠前者。
 sub pick_preferred_gallery (@cands) {
     return unless @cands;
+
     my $best      = $cands[0];
     my $best_rank = gallery_language_rank($best);
+    my $best_tags = $best->{ntags} // 0;
+
     for my $c ( @cands[ 1 .. $#cands ] ) {
         my $r = gallery_language_rank($c);
-        if ( $r < $best_rank ) {
+        my $n = $c->{ntags} // 0;
+        if ( $r < $best_rank || ( $r == $best_rank && $n > $best_tags ) ) {
             $best      = $c;
             $best_rank = $r;
+            $best_tags = $n;
         }
     }
     return $best;
@@ -763,12 +823,23 @@ sub get_tags_from_EH ( $ua, $gID, $gToken, $jpntitle, $additionaltags, $db_path,
     my $data    = $jsonresponse->{"gmetadata"};
     my @tags    = @{ @$data[0]->{"tags"} };
 
+    my $eh_title     = @$data[0]->{"title"}     // '';
+    my $eh_title_jpn = @$data[0]->{"title_jpn"} // '';
+
     # 只用 EH 原始标签判断画廊语言（后面会混入从文件名提取的语言标签，不能用于此判断）
     my $gallery_lang = primary_language_from_tags(@tags);
 
-    my $ehtitle = @$data[0]->{ ( $jpntitle ? "title_jpn" : "title" ) };
+    # 韩语、英语等非中文/非日语的候选属于“翻译兜底”：只有画廊标题与文件名完全一致时，
+    # 才保留画廊自带的 language:* 标签；否则不加入语言相关标签，避免把别的语言版本标记到本档案上。
+    my $keep_lang_tags = keep_gallery_language_tags( $gallery_lang, $archive_title, $eh_title, $eh_title_jpn );
+    if ( !$keep_lang_tags ) {
+        @tags = strip_language_bracket_tags(@tags);
+        $logger->info("Gallery language '$gallery_lang' but gallery title differs from filename; dropping language-related tags");
+    }
+
+    my $ehtitle = $jpntitle ? $eh_title_jpn : $eh_title;
     if ( $ehtitle eq "" && $jpntitle ) {
-        $ehtitle = @$data[0]->{"title"};
+        $ehtitle = $eh_title;
     }
     my $ehcat = lc @$data[0]->{"category"};
     $ehcat =~ s/\s+//g;
@@ -793,7 +864,12 @@ sub get_tags_from_EH ( $ua, $gID, $gToken, $jpntitle, $additionaltags, $db_path,
     }
     if ($extract_all_brackets) {
         push @tags, extract_all_bracket_tags( $archive_title // '' );
-        push @tags, extract_all_bracket_tags( $ehtitle );
+
+        # 兜底语言候选且标题与文件名不一致时，从刮到的标题里也别生成语言相关标签
+        # （例如韩语画廊标题里的 "[韓国翻訳]" 会生成 language:korean 与 标签:韓国翻訳）。
+        my @eh_bracket_tags = extract_all_bracket_tags( $ehtitle );
+        @eh_bracket_tags = strip_language_bracket_tags(@eh_bracket_tags) if !$keep_lang_tags;
+        push @tags, @eh_bracket_tags;
     }
     @tags = dedupe_tags(@tags);
 
