@@ -25,6 +25,7 @@ description: Venera 漫画源 venera_plugins/wnacg.js（紳士漫畫）调试速
 - 信息 `div.asTBcell.uwconn > label`：按首个 `：`/`:` 拆成 `labelMap`（页数/章节/状态/分类），不依赖标签顺序。
 - 真实标签 `div.addtags a.tagshow`；分类等多值按 `/`、`／` 拆分并去重（`_splitValues`/`_dedupe`）。
 - 上传者：`div.asTBcell.uwuinfo > a`（href `/albums-user-uid-<uid>.html`），名字 `... > a > p`。
+- 自建 tag 组名统一英文 key：`Uploader`、`Image Format`、`Pages`、`Chapters`、`Status`、`Categories`、`Tags`；在 `translation.zh_CN` / `zh_TW` 各自对照翻译（en 等环境 `.ts()` 自动回退英文 key）。网站抓到的值（分类/标签文本、页数等）保持原文不翻译。
 
 ## 合集 / 多章节
 - 合集检测：`div.sr_compact > a[data-chid]` 存在即合集。
@@ -51,6 +52,10 @@ description: Venera 漫画源 venera_plugins/wnacg.js（紳士漫畫）调试速
 ## 封面 / 图片
 - 封面/缩略图统一 `_normalizeCover`：`//host`、`////host` → `https://host`。
 - 图片页 `${baseUrl}/photos-gallery-aid-<id>.html`；正则 `//[^"]+/[^"]+\.[^"]+` 抓取，去尾引号后归一化。
+- 图片格式探测（`_detectImageFormat`）：
+  - 对封面 URL 用 `Network.fetchBytes('GET', url, { range:'bytes=0-63', accept:'*/*', referer: baseUrl+'/' }, null)` 取前 64 字节，按魔数识别 JPEG/PNG/WEBP/GIF/BMP/JXL/AVIF/HEIF；失败回退 `Content-Type`。
+  - 结果按 `wnacgImageFormat_<id>` 缓存；设置 `detectImageFormat`（默认开）；tag key `Image Format`（zh_CN 显示 `图片格式`，zh_TW 显示 `圖片格式`；值如 `JPEG`/`WEBP`/`PNG`）。
+  - **Cloudflare Polish 注意**：`Accept: */*` 返回源格式（jpeg/png/webp 保持）；浏览器式 `Accept: image/webp,...` 会把 JPEG/PNG 转成 WebP。探测必须用 `*/*`。
 
 ## 标签点击 / 搜索
 - `onClickTag`：`Uploader` → category（作品页）；其余 → `{ action:'search', keyword }`。
@@ -64,11 +69,12 @@ description: Venera 漫画源 venera_plugins/wnacg.js（紳士漫畫）调试速
 
 ## 本地验证（无需 App）
 通用 linkedom harness 见 `venera-plugin-dev`；wnacg 用例：
-- `loadInfo('411800')`：标题/标签正常，上传者 `Mother Emperor`，`wnacgUploaderPath_Mother Emperor = /albums-user-uid-41833.html`。
+- `loadInfo('411800')`：标题/标签正常，上传者 `Mother Emperor`，`wnacgUploaderPath_Mother Emperor = /albums-user-uid-41833.html`，`Image Format = ["JPEG"]`（显示 `图片格式`）；再次调用命中 `wnacgImageFormat_411800` 缓存（0 次 fetchBytes）。
+- 格式探测：`_detectImageFormat` 对 png/webp/jpg 样例分别返回 `PNG`/`WEBP`/`JPEG`。
 - `onClickTag('Uploader','Mother Emperor')` → `{action:'category', param:'/albums-user-uid-41833.html'}`。
 - `categoryComics.load(name, param, [], 1/2/3)` → 各 24 条、`maxPage` 递增（验证游标链/补链）。
 - 合集：找一个多章 aid 验证 `chapters.size`、`wnacgFirstEp` 存在、`loadEp(章节名)` 可读。
-- Node fetch 可直连 wnacg；需代理时给 fetch 配 undici `ProxyAgent` 或用系统代理。
+- Node 22 可用 `NODE_USE_ENV_PROXY=1`（或 `--use-env-proxy`）让 fetch 走 `HTTP_PROXY`；也可配 undici `ProxyAgent`。
 
 ## 验证清单
 - [ ] `node --check` 通过；`index.json` 版本与插件 `version` 一致。
@@ -76,3 +82,4 @@ description: Venera 漫画源 venera_plugins/wnacg.js（紳士漫畫）调试速
 - [ ] 合集章节数/排序/重名后缀正确；预览=第 1 话；`loadEp` 按章节名可读。
 - [ ] 上传者 tag 点击进入作品页，第 2/3 页游标翻页正确；切换域名后仍可用。
 - [ ] 普通标签走搜索；分类/排行分页正常。
+- [ ] `Image Format` tag（显示 `图片格式`/`圖片格式`）能显示 JPEG/WEBP/PNG；二次打开走缓存；关闭 `detectImageFormat` 后不探测。

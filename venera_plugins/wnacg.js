@@ -7,7 +7,7 @@ class Wnacg extends ComicSource {
     // unique id of the source
     key = "wnacg"
 
-    version = "1.1.3"
+    version = "1.1.4"
 
     minAppVersion = "1.0.0"
 
@@ -387,6 +387,75 @@ class Wnacg extends ComicSource {
         }
         this.saveData(cacheKey, nextMap)
         return { comics: comics, maxPage: pageNo }
+    }
+
+    // 根据图片文件头魔数判断格式
+    _sniffImageFormat(bytes) {
+        if (!bytes || bytes.length < 4) return null
+        if (bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) return 'JPEG'
+        if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47) return 'PNG'
+        if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return 'GIF'
+        if (bytes.length >= 12 &&
+            bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+            bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'WEBP'
+        if (bytes[0] === 0x42 && bytes[1] === 0x4D) return 'BMP'
+        if (bytes[0] === 0xFF && bytes[1] === 0x0A) return 'JXL'
+        if (bytes.length >= 12 &&
+            bytes[0] === 0x00 && bytes[1] === 0x00 && bytes[2] === 0x00 && bytes[3] === 0x0C &&
+            bytes[4] === 0x4A && bytes[5] === 0x58 && bytes[6] === 0x4C && bytes[7] === 0x20) return 'JXL'
+        if (bytes.length >= 12 &&
+            bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) {
+            let brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11])
+            if (brand === 'avif' || brand === 'avis') return 'AVIF'
+            if (brand === 'heic' || brand === 'heix' || brand === 'mif1' || brand === 'msf1') return 'HEIF'
+        }
+        return null
+    }
+
+    _formatFromContentType(headers) {
+        if (!headers) return null
+        let ct = ''
+        for (let k in headers) {
+            if (String(k).toLowerCase() === 'content-type') {
+                ct = String(headers[k]).toLowerCase()
+                break
+            }
+        }
+        let m = RegExp("image/([a-z0-9.+-]+)").exec(ct)
+        if (!m) return null
+        let sub = m[1]
+        if (sub === 'jpeg' || sub === 'jpg') return 'JPEG'
+        if (sub === 'png') return 'PNG'
+        if (sub === 'webp') return 'WEBP'
+        if (sub === 'gif') return 'GIF'
+        if (sub === 'avif') return 'AVIF'
+        if (sub === 'heic' || sub === 'heif') return 'HEIF'
+        if (sub.indexOf('svg') >= 0) return 'SVG'
+        return sub.toUpperCase()
+    }
+
+    // 用 Range 读取图片前 64 字节探测格式，结果按 comic id 缓存
+    async _detectImageFormat(id, url) {
+        let cacheKey = 'wnacgImageFormat_' + id
+        let cached = this.loadData(cacheKey)
+        if (cached) return cached
+        let fmt = null
+        try {
+            let res = await Network.fetchBytes('GET', url, {
+                'range': 'bytes=0-63',
+                'accept': '*/*',
+                'referer': this.baseUrl + '/',
+            }, null)
+            if (res && res.status >= 200 && res.status < 300 && res.body) {
+                let bytes = new Uint8Array(res.body)
+                fmt = this._sniffImageFormat(bytes)
+                if (!fmt) fmt = this._formatFromContentType(res.headers)
+            }
+        } catch (e) {
+            // 探测失败不影响详情加载
+        }
+        if (fmt) this.saveData(cacheKey, fmt)
+        return fmt
     }
 
     parseComic(c) {
@@ -938,13 +1007,18 @@ class Wnacg extends ComicSource {
 
             let tags = new Map()
             if (uploader) tags.set("Uploader", [uploader])
-            if (labelMap["頁數"]) tags.set("頁數", [labelMap["頁數"]])
-            if (labelMap["章節"]) tags.set("章節", [labelMap["章節"]])
-            if (labelMap["狀態"]) tags.set("狀態", [labelMap["狀態"]])
-            if (labelMap["分類"]) tags.set("分類", this._splitValues(labelMap["分類"]))
-            if (rawTags.length > 0) tags.set("標籤", rawTags)
+            if (labelMap["頁數"]) tags.set("Pages", [labelMap["頁數"]])
+            if (labelMap["章節"]) tags.set("Chapters", [labelMap["章節"]])
+            if (labelMap["狀態"]) tags.set("Status", [labelMap["狀態"]])
+            if (labelMap["分類"]) tags.set("Categories", this._splitValues(labelMap["分類"]))
+            if (rawTags.length > 0) tags.set("Tags", rawTags)
 
             document.dispose()
+
+            if (cover && this.loadSetting('detectImageFormat') !== false) {
+                let fmt = await this._detectImageFormat(id, cover)
+                if (fmt) tags.set("Image Format", [fmt])
+            }
 
             let details = {
                 title: title,
@@ -1088,6 +1162,11 @@ class Wnacg extends ComicSource {
                 validator: String.raw`^(?!:\/\/)(?=.{1,253})([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$`,
                 default: 'wnacg.com',
             },
+            detectImageFormat: {
+                title: "Detect Image Format",
+                type: "switch",
+                default: true,
+            },
         }
     }
 
@@ -1098,9 +1177,16 @@ class Wnacg extends ComicSource {
             'Refresh Domain List on Startup': '启动时刷新域名列表',
             'Domain Selection': '域名选择',
             'Custom Domain': '自定义域名',
+            'Detect Image Format': '探测图片格式',
             'Custom domain is not set': '未设置自定义域名',
             'Selected domain is unavailable': '所选域名不可用，请先刷新域名列表',
             'Uploader': '上传者',
+            'Image Format': '图片格式',
+            'Pages': '页数',
+            'Chapters': '章节',
+            'Status': '状态',
+            'Categories': '分类',
+            'Tags': '标签',
             'Day': '日',
             'Week': '周',
             'Month': '月',
@@ -1111,9 +1197,16 @@ class Wnacg extends ComicSource {
             'Refresh Domain List on Startup': '啟動時刷新域名列表',
             'Domain Selection': '域名選擇',
             'Custom Domain': '自定義域名',
+            'Detect Image Format': '探測圖片格式',
             'Custom domain is not set': '未設置自定義域名',
             'Selected domain is unavailable': '所選域名不可用，請先刷新域名列表',
             'Uploader': '上傳者',
+            'Image Format': '圖片格式',
+            'Pages': '頁數',
+            'Chapters': '章節',
+            'Status': '狀態',
+            'Categories': '分類',
+            'Tags': '標籤',
             'Day': '日',
             'Week': '周',
             'Month': '月',
